@@ -23,6 +23,9 @@ public class LiepinConfigEntity {
     /** 薪资代码或范围 */
     private String salaryCode;
 
+    /** 岗位间等待时间上限（秒），实际停顿在 [waitTime/2, waitTime] 之间随机 */
+    private Integer waitTime;
+
     /** 创建时间 */
     private LocalDateTime createdAt;
 

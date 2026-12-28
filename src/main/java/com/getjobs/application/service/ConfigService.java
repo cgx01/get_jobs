@@ -264,6 +264,11 @@ public class ConfigService {
             config.setSalary((codeByName != null && !codeByName.isEmpty()) ? codeByName : salaryCode.trim());
         }
 
+        // 岗位间等待时间上限（秒）：未配置或非正数时交由 Worker 使用默认值
+        if (entity != null && entity.getWaitTime() != null && entity.getWaitTime() > 0) {
+            config.setWaitTime(entity.getWaitTime());
+        }
+
         return config;
     }
 
