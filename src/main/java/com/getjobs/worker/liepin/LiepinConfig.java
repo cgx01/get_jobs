@@ -25,9 +25,4 @@ public class LiepinConfig {
      */
     private String salary;
 
-    /**
-     * 岗位间等待时间上限（秒），为空或非法时回退默认值
-     */
-    private Integer waitTime;
-
 }

@@ -414,30 +414,26 @@ public class Boss {
                     }
                 }
 
-                // 过滤（全部基于 JSON 字段），并输出过滤原因；已请求过详情接口，补短停顿避免连续刷详情触发风控
+                // 过滤（全部基于 JSON 字段），并输出过滤原因
                 if (jobName != null && blackJobs != null && blackJobs.stream().anyMatch(jobName::contains)) {
                     String term = findMatchedTerm(blackJobs, jobName);
                     log.info("被过滤：职位黑名单命中 | 公司：{} | 岗位：{} | 关键词：{}", bossCompany != null ? bossCompany : "", jobName, term != null ? term : "");
-                    pauseAfterFilteredJob();
                     continue;
                 }
                 // HR活跃状态过滤：当开启过滤开关且活跃描述包含“年”时，视为不活跃
                 boolean hrInactiveByYear = bossActive != null && bossActive.contains("年");
                 if (Boolean.TRUE.equals(config.getFilterDeadHR()) && hrInactiveByYear) {
                     log.info("被过滤：HR活跃状态包含‘年’ | 公司：{} | 岗位：{} | 活跃：{}", bossCompany != null ? bossCompany : "", jobName != null ? jobName : "", bossActive);
-                    pauseAfterFilteredJob();
                     continue;
                 }
                 if (bossCompany != null && blackCompanies != null && blackCompanies.stream().anyMatch(bossCompany::contains)) {
                     String term = findMatchedTerm(blackCompanies, bossCompany);
                     log.info("被过滤：公司黑名单命中 | 公司：{} | 岗位：{} | 关键词：{}", bossCompany, jobName != null ? jobName : "", term != null ? term : "");
-                    pauseAfterFilteredJob();
                     continue;
                 }
                 if (bossJobTitle != null && blackRecruiters != null && blackRecruiters.stream().anyMatch(bossJobTitle::contains)) {
                     String term = findMatchedTerm(blackRecruiters, bossJobTitle);
                     log.info("被过滤：招聘者黑名单命中 | 公司：{} | 岗位：{} | 招聘者：{} | 关键词：{}", bossCompany != null ? bossCompany : "", jobName != null ? jobName : "", bossJobTitle, term != null ? term : "");
-                    pauseAfterFilteredJob();
                     continue;
                 }
 
@@ -1753,19 +1749,13 @@ public class Boss {
 
     /** wait_time 没配或配得不合法时用的秒数 */
     private static final int DEFAULT_WAIT_TIME_SECONDS = 10;
-    /** 命中过滤跳过时的轻量随机停顿区间（秒），避免连续快速刷 detail.json 触发风控 */
-    static final int FILTERED_PAUSE_MIN_SECONDS = 2;
-    static final int FILTERED_PAUSE_MAX_SECONDS = 4;
 
     /**
      * 取配置里的 wait_time（秒），非法值一律退回默认值。
      */
     private int resolveWaitTimeSeconds() {
-        return resolveWaitTimeSeconds(config == null ? null : config.getWaitTime());
-    }
-
-    static int resolveWaitTimeSeconds(String raw) {
         try {
+            String raw = config == null ? null : config.getWaitTime();
             if (raw != null && !raw.isBlank()) {
                 int parsed = Integer.parseInt(raw.trim());
                 if (parsed > 0) {
@@ -1778,37 +1768,6 @@ public class Boss {
         return DEFAULT_WAIT_TIME_SECONDS;
     }
 
-    static int samplePauseSeconds(int waitTime, boolean debugger) {
-        if (debugger) {
-            return waitTime;
-        }
-        int min = Math.max(1, waitTime / 2);
-        return min >= waitTime ? waitTime
-                : ThreadLocalRandom.current().nextInt(min, waitTime + 1);
-    }
-
-    static int sampleFilteredPauseSeconds() {
-        return ThreadLocalRandom.current().nextInt(FILTERED_PAUSE_MIN_SECONDS, FILTERED_PAUSE_MAX_SECONDS + 1);
-    }
-
-    private void sleepWithStopCheck(int seconds) {
-        for (int i = 0; i < seconds; i++) {
-            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
-                return;
-            }
-            PlaywrightUtil.sleep(1);
-        }
-    }
-
-    /**
-     * 命中黑名单 / 不活跃 HR 过滤后的轻量随机停顿（2~4 秒）。
-     */
-    private void pauseAfterFilteredJob() {
-        int seconds = sampleFilteredPauseSeconds();
-        log.debug("过滤岗位后停顿 {} 秒", seconds);
-        sleepWithStopCheck(seconds);
-    }
-
     /**
      * 每处理完一个岗位后的停顿。
      * <p>
@@ -1819,9 +1778,16 @@ public class Boss {
      */
     private void pauseBetweenJobs() {
         int waitTime = resolveWaitTimeSeconds();
-        int seconds = samplePauseSeconds(waitTime, Boolean.TRUE.equals(config.getDebugger()));
+        int seconds;
+        if (Boolean.TRUE.equals(config.getDebugger())) {
+            seconds = waitTime;
+        } else {
+            int min = Math.max(1, waitTime / 2);
+            seconds = min >= waitTime ? waitTime
+                    : ThreadLocalRandom.current().nextInt(min, waitTime + 1);
+        }
         log.debug("岗位间停顿 {} 秒（wait_time={}，debugger={}）", seconds, waitTime, config.getDebugger());
-        sleepWithStopCheck(seconds);
+        PlaywrightUtil.sleep(seconds);
     }
 
     /**

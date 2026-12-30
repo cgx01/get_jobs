@@ -18,11 +18,9 @@ import org.springframework.stereotype.Component;
 import org.springframework.beans.factory.annotation.Autowired;
 
 // 移除保存页面源码相关的导入
-import com.getjobs.worker.utils.PlaywrightUtil;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
 
 import static com.getjobs.worker.liepin.Locators.*;
@@ -231,46 +229,7 @@ public class Liepin {
         }
     }
 
-    static final int DEFAULT_WAIT_TIME_SECONDS = 25;
-    static final int SKIP_PAUSE_MIN_SECONDS = 2;
-    static final int SKIP_PAUSE_MAX_SECONDS = 4;
-
     private final java.util.Set<String> contacted = new java.util.HashSet<>();
-
-    static int resolveWaitTimeSeconds(Integer configured) {
-        return (configured != null && configured > 0) ? configured : DEFAULT_WAIT_TIME_SECONDS;
-    }
-
-    static int sampleContactPauseSeconds(Integer configuredWaitTime) {
-        int max = resolveWaitTimeSeconds(configuredWaitTime);
-        int min = Math.max(1, max / 2);
-        return min >= max ? max : ThreadLocalRandom.current().nextInt(min, max + 1);
-    }
-
-    static int sampleSkipPauseSeconds() {
-        return ThreadLocalRandom.current().nextInt(SKIP_PAUSE_MIN_SECONDS, SKIP_PAUSE_MAX_SECONDS + 1);
-    }
-
-    private void sleepWithStopCheck(int seconds) {
-        for (int i = 0; i < seconds; i++) {
-            if (shouldStop()) {
-                return;
-            }
-            PlaywrightUtil.sleep(1);
-        }
-    }
-
-    private void pauseAfterCard(boolean initiatedChat) {
-        if (shouldStop()) {
-            return;
-        }
-        int seconds = initiatedChat
-                ? sampleContactPauseSeconds(config == null ? null : config.getWaitTime())
-                : sampleSkipPauseSeconds();
-        log.debug("猎聘岗位间停顿 {} 秒（initiatedChat={}, waitTime={}）",
-                seconds, initiatedChat, config == null ? null : config.getWaitTime());
-        sleepWithStopCheck(seconds);
-    }
 
     private void submit(String keyword) {
         // 清洗关键词：去掉前后引号与多余空白
@@ -309,15 +268,13 @@ public class Liepin {
                     existing++;
                     continue;
                 }
-                boolean initiatedChat = false;
                 try {
                     Locator card = cards.nth(i);
                     if (!id.equals(card.evaluate(CARD_KEY))) {
                         seen.remove(id); // 虚拟列表已复用节点，下轮重新定位
                         continue;
                     }
-                    initiatedChat = contact(card, id);
-                    if (!initiatedChat) existing++;
+                    if (!contact(card, id)) existing++;
                 } catch (TimeoutError e) {
                     skipped++;
                     if (skipped == 1) log.warn("[猎聘] 第{}张卡片未确认详情、聊天入口或聊天窗口，跳过", i + 1);
@@ -330,7 +287,6 @@ public class Liepin {
                     info("聊天窗口未关闭，停止当前关键词，避免误操作");
                     return;
                 }
-                pauseAfterCard(initiatedChat);
             }
             if (seen.size() > start) {
                 info(String.format("【%s】第%d批：新增岗位%d，确认聊天%d，已沟通%d，未确认%d，累计岗位%d",

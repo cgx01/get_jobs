@@ -73,9 +73,6 @@ public class LiepinService {
             try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN job_city"); } catch (Exception ignored) {}
             try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN comp_full_name"); } catch (Exception ignored) {}
             try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN comp_kind"); } catch (Exception ignored) {}
-            // 兼容旧库：为 liepin_config 增加 wait_time 列（默认 25 秒），已存在则忽略
-            try { stmt.execute("ALTER TABLE liepin_config ADD COLUMN wait_time INTEGER DEFAULT 25"); } catch (Exception ignored) {}
-            try { stmt.execute("UPDATE liepin_config SET wait_time = 25 WHERE wait_time IS NULL OR wait_time <= 0"); } catch (Exception ignored) {}
             log.info("确保 liepin_data 表已存在");
         } catch (Exception e) {
             log.warn("创建 liepin_data 表失败: {}", e.getMessage());
@@ -266,8 +263,7 @@ public class LiepinService {
     public LiepinConfigEntity updateConfig(LiepinConfigEntity config) {
         config.setUpdatedAt(LocalDateTime.now());
         liepinConfigMapper.updateById(config);
-        LiepinConfigEntity updated = config.getId() != null ? liepinConfigMapper.selectById(config.getId()) : null;
-        return updated != null ? updated : config;
+        return config;
     }
 
     /**
@@ -278,9 +274,6 @@ public class LiepinService {
         LiepinConfigEntity existing = getFirstConfig();
         if (existing == null) {
             // 不存在记录，插入新配置
-            if (config.getWaitTime() == null || config.getWaitTime() <= 0) {
-                config.setWaitTime(25);
-            }
             config.setCreatedAt(LocalDateTime.now());
             config.setUpdatedAt(LocalDateTime.now());
             liepinConfigMapper.insert(config);
@@ -296,9 +289,6 @@ public class LiepinService {
         }
         if (config.getSalaryCode() != null) {
             existing.setSalaryCode(config.getSalaryCode());
-        }
-        if (config.getWaitTime() != null) {
-            existing.setWaitTime(config.getWaitTime());
         }
         existing.setUpdatedAt(LocalDateTime.now());
         liepinConfigMapper.updateById(existing);
