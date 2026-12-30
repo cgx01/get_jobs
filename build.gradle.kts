@@ -243,6 +243,8 @@ tasks.named<BootRun>("bootRun") {
     dependsOn(installPatchrightDriver, buildFrontend)
 
     systemProperty("file.encoding", "UTF-8")
+    systemProperty("stdout.encoding", "UTF-8")
+    systemProperty("stderr.encoding", "UTF-8")
     systemProperty("sun.stdout.encoding", "UTF-8")
     systemProperty("sun.stderr.encoding", "UTF-8")
     // 示例：把当天日期传给日志或应用
