@@ -4,6 +4,7 @@ import com.getjobs.application.entity.AiEntity;
 import com.getjobs.application.service.AiService;
 import com.getjobs.application.service.BossResumeImageService;
 import com.getjobs.application.service.BossService;
+import com.getjobs.worker.utils.Bot;
 import com.getjobs.worker.utils.Job;
 import com.getjobs.worker.utils.JobUtils;
 import com.getjobs.worker.utils.PlaywrightUtil;
@@ -29,6 +30,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static com.getjobs.worker.boss.Locators.*;
 
@@ -79,6 +82,22 @@ public class Boss {
     private static final double LOAD_STATE_TIMEOUT = 10_000;
     /** 图片选择完成后，等待聊天区出现本人图片消息的最长时间 */
     private static final int IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS = 45;
+    /** 过滤跳过卡片后的随机停顿区间（秒，含端点） */
+    static final int FILTERED_PAUSE_MIN_SECONDS = 4;
+    static final int FILTERED_PAUSE_MAX_SECONDS = 7;
+    /** 每连续点击多少个卡片触发一次批次小歇 */
+    static final int BATCH_BREAK_EVERY_CARDS = 20;
+    /** 批次小歇随机停顿区间（秒，含端点） */
+    static final int BATCH_BREAK_MIN_SECONDS = 12;
+    static final int BATCH_BREAK_MAX_SECONDS = 20;
+    /** 连续未获取到岗位详情触发风控熔断的阈值 */
+    static final int MAX_CONSECUTIVE_EMPTY_DETAILS = 3;
+
+    private static final Pattern RESTORE_TIME_PATTERN =
+            Pattern.compile("将于\\s*(\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}(?::\\d{2})?)\\s*恢复正常");
+
+    private boolean riskControlAborted = false;
+    private int cardsClickedInRun = 0;
 
     /**
      * 进度回调接口
@@ -109,6 +128,8 @@ public class Boss {
      * 执行投递
      */
     public int execute() {
+        riskControlAborted = false;
+        cardsClickedInRun = 0;
         // 切换到 Boss 标签页前台，避免停留在后台标签页时 Chrome 节流导致滚动翻页失效
         try {
             if (page != null) {
@@ -117,13 +138,19 @@ public class Boss {
         } catch (Exception ignored) {}
 
         for (String cityCode : config.getCityCode()) {
-            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
-                progressCallback.accept("用户取消投递", 0, 0);
+            if (riskControlAborted) {
+                break;
+            }
+            if (shouldStop()) {
+                reportProgress("用户取消投递", 0, 0);
                 break;
             }
             postJobByCity(cityCode);
-            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
-                progressCallback.accept("用户取消投递", 0, 0);
+            if (riskControlAborted) {
+                break;
+            }
+            if (shouldStop()) {
+                reportProgress("用户取消投递", 0, 0);
                 break;
             }
         }
@@ -234,9 +261,12 @@ public class Boss {
     private void postJobByCity(String cityCode) {
         String searchUrl = getSearchUrl(cityCode);
         for (String keyword : config.getKeywords()) {
+            if (riskControlAborted) {
+                return;
+            }
             // 检查是否需要停止
-            if (shouldStopCallback.get()) {
-                progressCallback.accept("用户取消投递", 0, 0);
+            if (shouldStop()) {
+                reportProgress("用户取消投递", 0, 0);
                 return;
             }
 
@@ -245,19 +275,30 @@ public class Boss {
             String encodedKeyword = URLEncoder.encode(keyword, StandardCharsets.UTF_8);
 
             String url = searchUrl + (searchUrl.contains("?") ? "&" : "?") + "query=" + encodedKeyword;
-            // 单个关键词失败不该让整个投递任务中止，下面整段都包在 try 里
+            // 单个关键词失败不该让整个投递任务中止，下面整段都包在 try 里（风控熔断除外）
             try {
             // 进列表页 + 等列表渲染，整段带重试
             openJobListWithRetry(keyword, url, cityCode);
+            if (riskControlAborted) {
+                return;
+            }
+            if (shouldStop()) {
+                reportProgress("用户取消投递", 0, 0);
+                return;
+            }
 
             // 1. 基于 footer 出现滚动到底，确保加载全部岗位
             if (!scrollToLoadAllJobs(keyword)) {
                 return;
             }
+            if (checkSecurityVerifyAndAbort(keyword, "滚动加载岗位后被跳转到安全验证页")
+                    || checkAccessRestrictionAndAbort(keyword)) {
+                return;
+            }
             // 统计最终岗位数量
             int loadedCount = countJobCards();
             log.info("【{}】岗位已全部加载，总数:{}", keyword, loadedCount);
-            progressCallback.accept("岗位加载完成：" + keyword, 0, loadedCount);
+            reportProgress("岗位加载完成：" + keyword, 0, loadedCount);
 
             // 2. 回到页面顶部
             page.evaluate("window.scrollTo(0, 0);");
@@ -266,10 +307,14 @@ public class Boss {
             // 3. 逐个遍历所有岗位
             Locator cards = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
             int count = cards.count();
+            int consecutiveEmptyDetails = 0;
             for (int i = 0; i < count; i++) {
+                if (riskControlAborted) {
+                    return;
+                }
                 // 检查是否需要停止
-                if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
-                    progressCallback.accept("用户取消投递", i, count);
+                if (shouldStop()) {
+                    reportProgress("用户取消投递", i, count);
                     return;
                 }
 
@@ -301,6 +346,7 @@ public class Boss {
                     }
                 } catch (Throwable ignore) {
                 }
+                cardsClickedInRun++;
                 PlaywrightUtil.sleep(1);
 
                 // 统一从请求返回的 JSON 中获取数据并做过滤
@@ -354,26 +400,56 @@ public class Boss {
                     }
                 }
 
+                if (detailResp != null && jobName != null && !jobName.isBlank()) {
+                    consecutiveEmptyDetails = 0;
+                } else {
+                    if (checkSecurityVerifyAndAbort(keyword, "点击岗位卡片未获取到详情，页面已跳转到安全验证页")
+                            || checkAccessRestrictionAndAbort(keyword)) {
+                        return;
+                    }
+                    consecutiveEmptyDetails++;
+                    log.warn("【{}】第 {}/{} 个岗位未获取到有效详情（连续第 {}/{} 次）",
+                            keyword, i + 1, count, consecutiveEmptyDetails, MAX_CONSECUTIVE_EMPTY_DETAILS);
+                    if (consecutiveEmptyDetails >= MAX_CONSECUTIVE_EMPTY_DETAILS) {
+                        abortForRiskControl("连续3次未获取到岗位详情（疑似触发风控或页面异常）",
+                                keyword,
+                                String.format("连续 %d 次点击卡片未获取到岗位详情（当前第 %d/%d 个岗位）",
+                                        consecutiveEmptyDetails, i + 1, count));
+                        return;
+                    }
+                    pauseAfterFilteredJob();
+                    pauseBatchBreakIfNeeded();
+                    continue;
+                }
+
                 // 过滤（全部基于 JSON 字段），并输出过滤原因
                 if (jobName != null && blackJobs != null && blackJobs.stream().anyMatch(jobName::contains)) {
                     String term = findMatchedTerm(blackJobs, jobName);
                     log.info("被过滤：职位黑名单命中 | 公司：{} | 岗位：{} | 关键词：{}", bossCompany != null ? bossCompany : "", jobName, term != null ? term : "");
+                    pauseAfterFilteredJob();
+                    pauseBatchBreakIfNeeded();
                     continue;
                 }
                 // HR活跃状态过滤：当开启过滤开关且活跃描述包含“年”时，视为不活跃
                 boolean hrInactiveByYear = bossActive != null && bossActive.contains("年");
                 if (Boolean.TRUE.equals(config.getFilterDeadHR()) && hrInactiveByYear) {
                     log.info("被过滤：HR活跃状态包含‘年’ | 公司：{} | 岗位：{} | 活跃：{}", bossCompany != null ? bossCompany : "", jobName != null ? jobName : "", bossActive);
+                    pauseAfterFilteredJob();
+                    pauseBatchBreakIfNeeded();
                     continue;
                 }
                 if (bossCompany != null && blackCompanies != null && blackCompanies.stream().anyMatch(bossCompany::contains)) {
                     String term = findMatchedTerm(blackCompanies, bossCompany);
                     log.info("被过滤：公司黑名单命中 | 公司：{} | 岗位：{} | 关键词：{}", bossCompany, jobName != null ? jobName : "", term != null ? term : "");
+                    pauseAfterFilteredJob();
+                    pauseBatchBreakIfNeeded();
                     continue;
                 }
                 if (bossJobTitle != null && blackRecruiters != null && blackRecruiters.stream().anyMatch(bossJobTitle::contains)) {
                     String term = findMatchedTerm(blackRecruiters, bossJobTitle);
                     log.info("被过滤：招聘者黑名单命中 | 公司：{} | 岗位：{} | 招聘者：{} | 关键词：{}", bossCompany != null ? bossCompany : "", jobName != null ? jobName : "", bossJobTitle, term != null ? term : "");
+                    pauseAfterFilteredJob();
+                    pauseBatchBreakIfNeeded();
                     continue;
                 }
 
@@ -387,7 +463,7 @@ public class Boss {
                 job.setJobInfo(jobDesc != null ? jobDesc : "");
 
                 // 输出
-                progressCallback.accept("正在投递：" + jobName, i + 1, count);
+                reportProgress("正在投递：" + jobName, i + 1, count);
                 if (resumeSubmission(keyword, job)) {
                     postCount++;
                 }
@@ -403,18 +479,24 @@ public class Boss {
                 // 按 wait_time 降速，别把风控刷出来
                 pauseBetweenJobs();
 
-                // 停顿期间可能已经被弹到安全验证页，发现了就停下来等人工过验证，
-                // 而不是继续闷头点下去（继续点只会让后面的关键词全部失败）
-                if (isSecurityVerifyUrl(safeUrl())) {
-                    log.warn("【{}】遍历过程中被跳转到安全验证页：{}", keyword, safeUrl());
-                    if (progressCallback != null) {
-                        progressCallback.accept("触发Boss安全校验，请在浏览器中手动完成验证", i + 1, count);
-                    }
-                    waitForSliderVerify(page);
+                if (shouldStop()) {
+                    reportProgress("用户取消投递", i + 1, count);
+                    return;
                 }
+
+                // 停顿期间若被跳转到安全验证页或访问受限页，立即发送企业微信告警并中止整个任务
+                if (checkSecurityVerifyAndAbort(keyword, "遍历岗位停顿后被跳转到安全验证页")
+                        || checkAccessRestrictionAndAbort(keyword)) {
+                    return;
+                }
+
+                pauseBatchBreakIfNeeded();
             }
             log.info("【{}】岗位已投递完毕！已投递岗位数量:{}", keyword, postCount);
             } catch (Exception e) {
+                if (riskControlAborted) {
+                    return;
+                }
                 log.error("【{}】处理失败，跳过该关键词继续下一个：{}", keyword, e.getMessage(), e);
                 if (progressCallback != null) {
                     progressCallback.accept("关键词[" + keyword + "]失败已跳过：" + e.getMessage(), 0, 0);
@@ -823,20 +905,35 @@ public class Boss {
         // 试三轮的话一个关键词失败要耗掉好几分钟，界面上看着就是"卡住不动"
         RuntimeException last = null;
         for (int attempt = 1; attempt <= 2; attempt++) {
+            if (riskControlAborted || shouldStop()) {
+                return;
+            }
             try {
                 openJobList(keyword, targetUrl, cityCode);
-                waitForJobList();
+                if (riskControlAborted || shouldStop()) {
+                    return;
+                }
+                waitForJobList(keyword);
                 return;
             } catch (RuntimeException e) {
+                if (riskControlAborted || shouldStop()) {
+                    return;
+                }
+                if (checkSecurityVerifyAndAbort(keyword, "进入岗位列表异常后检测到安全验证页")
+                        || checkAccessRestrictionAndAbort(keyword)) {
+                    return;
+                }
                 last = e;
                 log.warn("【{}】进入岗位列表失败（第{}/2次）：{}", keyword, attempt,
                         e.getMessage() == null ? e.toString() : e.getMessage().split("\n")[0]);
                 if (attempt < 2) {
-                    PlaywrightUtil.sleep(3);
+                    sleepSecondsWithStopCheck(3);
                 }
             }
         }
-        throw last;
+        if (last != null) {
+            throw last;
+        }
     }
 
     private static final int SCROLL_MAX_ROUNDS = 300;
@@ -935,10 +1032,11 @@ public class Boss {
         boolean loadedAll = false;
         String lastScrollState = "";
         for (int i = 0; i < SCROLL_MAX_ROUNDS; i++) {
-            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
-                if (progressCallback != null) {
-                    progressCallback.accept("用户取消投递", 0, 0);
-                }
+            if (riskControlAborted) {
+                return false;
+            }
+            if (shouldStop()) {
+                reportProgress("用户取消投递", 0, 0);
                 return false;
             }
             try {
@@ -1025,7 +1123,7 @@ public class Boss {
      * 等待岗位列表容器出现，带重试。
      * 页面在这期间可能还在跳转，一次失败不代表真的没有列表。
      */
-    private void waitForJobList() {
+    private void waitForJobList(String keyword) {
         // Boss 改版频繁，推荐页和搜索结果页的容器类名不一样。
         // 用逗号把候选选择器拼成一个，让 Playwright 一次性等"任意一个先出现"，
         // 不要逐个 8 秒串行试 —— 那样一轮就要 48 秒，页面正常时也慢得像卡死。
@@ -1038,12 +1136,19 @@ public class Boss {
                 "li.job-card-wrapper");
 
         for (int attempt = 1; attempt <= 3; attempt++) {
+            if (riskControlAborted || shouldStop()) {
+                return;
+            }
             try {
                 page.waitForSelector(containers,
                         new Page.WaitForSelectorOptions().setTimeout(15_000));
                 log.info("岗位列表容器已出现（第{}次尝试）", attempt);
                 return;
             } catch (Exception e) {
+                if (checkSecurityVerifyAndAbort(keyword, "等待岗位列表期间被跳转到安全验证页")
+                        || checkAccessRestrictionAndAbort(keyword)) {
+                    return;
+                }
                 log.warn("等待岗位列表失败（第{}/3次），当前页面: {}", attempt, safeUrl());
                 settleAfterNavigation();
             }
@@ -1082,20 +1187,13 @@ public class Boss {
     }
 
     /**
-     * 落地后检查是否被弹到风控/验证页，日志里能直接看出是哪一步触发的。
+     * 落地后检查是否被弹到滑块验证页或访问受限页，一旦命中立即发送告警并熔断整轮任务。
      */
     private void warnIfSecurityCheck(String keyword) {
-        String url = page.url();
-        if (url == null) {
+        if (checkSecurityVerifyAndAbort(keyword, "进入岗位列表时被跳转到安全验证页")) {
             return;
         }
-        if (isSecurityVerifyUrl(url)) {
-            log.warn("【{}】进入岗位列表时被跳转到验证页：{}", keyword, url);
-            if (progressCallback != null) {
-                progressCallback.accept("触发Boss安全校验，请手动完成验证", 0, 0);
-            }
-            waitForSliderVerify(page);
-        }
+        checkAccessRestrictionAndAbort(keyword);
     }
 
     /**
@@ -1330,7 +1428,7 @@ public class Boss {
     /**
      * 追加保存原始 JSON 到 target/job.txt
      */
-    private void appendRawJson(String body) {
+    void appendRawJson(String body) {
         try {
             java.io.File dir = new java.io.File("target");
             if (!dir.exists()) dir.mkdirs();
@@ -1888,17 +1986,74 @@ public class Boss {
                     : ThreadLocalRandom.current().nextInt(min, waitTime + 1);
         }
         log.debug("岗位间停顿 {} 秒（wait_time={}，debugger={}）", seconds, waitTime, config.getDebugger());
-        PlaywrightUtil.sleep(seconds);
+        sleepSecondsWithStopCheck(seconds);
+    }
+
+    static int sampleFilteredPauseSeconds() {
+        return ThreadLocalRandom.current().nextInt(FILTERED_PAUSE_MIN_SECONDS, FILTERED_PAUSE_MAX_SECONDS + 1);
+    }
+
+    static int sampleBatchBreakSeconds() {
+        return ThreadLocalRandom.current().nextInt(BATCH_BREAK_MIN_SECONDS, BATCH_BREAK_MAX_SECONDS + 1);
+    }
+
+    void pauseAfterFilteredJob() {
+        if (shouldStop() || riskControlAborted) {
+            return;
+        }
+        int seconds = sampleFilteredPauseSeconds();
+        log.debug("过滤跳过岗位，随机停顿 {} 秒防风控", seconds);
+        sleepSecondsWithStopCheck(seconds);
+    }
+
+    void pauseBatchBreakIfNeeded() {
+        if (shouldStop() || riskControlAborted) {
+            return;
+        }
+        if (cardsClickedInRun > 0 && cardsClickedInRun % BATCH_BREAK_EVERY_CARDS == 0) {
+            int seconds = sampleBatchBreakSeconds();
+            log.info("已连续浏览 {} 个岗位，随机小歇 {} 秒防风控", cardsClickedInRun, seconds);
+            sleepSecondsWithStopCheck(seconds);
+        }
+    }
+
+    void sleepSecondsWithStopCheck(int seconds) {
+        if (seconds <= 0) {
+            return;
+        }
+        for (int elapsed = 0; elapsed < seconds; elapsed++) {
+            if (shouldStop() || riskControlAborted) {
+                return;
+            }
+            PlaywrightUtil.sleep(1);
+        }
+    }
+
+    private boolean shouldStop() {
+        return shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get());
+    }
+
+    private void reportProgress(String message, Integer current, Integer total) {
+        if (progressCallback != null) {
+            progressCallback.accept(message, current, total);
+        }
+    }
+
+    boolean isRiskControlAborted() {
+        return riskControlAborted;
+    }
+
+    int getCardsClickedInRun() {
+        return cardsClickedInRun;
     }
 
     /**
      * 判断是不是 Boss 的安全验证页。
      * <p>
      * 实测密集遍历后会被弹到 /web/passport/zp/verify.html（极验滑块，页面上是
-     * div.geetest_success_correct 那一套），而原来的判断只认 verify-slider，
-     * 导致真正遇到验证时程序把关键词当失败跳过，人也不知道要去过验证。
+     * div.geetest_success_correct 那一套）。
      */
-    private static boolean isSecurityVerifyUrl(String url) {
+    static boolean isSecurityVerifyUrl(String url) {
         if (url == null) {
             return false;
         }
@@ -1908,28 +2063,114 @@ public class Boss {
                 || url.contains("security-check");
     }
 
-    private void waitForSliderVerify(Page page) {
-        // 最多等待5分钟（防呆，防止死循环）
-        long start = System.currentTimeMillis();
-        while (true) {
-            String url = page.url();
-            if (isSecurityVerifyUrl(url)) {
-                progressCallback.accept("请手动完成Boss直聘滑块验证，通过后在控制台回车继续...", 0, 0);
-                System.out.println("\n【滑块验证】请手动完成Boss直聘滑块验证，通过后在控制台回车继续…");
-                try {
-                    System.in.read();
-                } catch (Exception e) {
-                    log.error("等待滑块验证输入异常: {}", e.getMessage());
-                }
-                PlaywrightUtil.sleep(1);
-                // 验证通过后页面url会变，循环再检测一次
-                continue;
+    static boolean isAccessRestrictedPage(String url, String bodyText) {
+        if (url != null) {
+            String lowerUrl = url.toLowerCase(Locale.ROOT);
+            if (lowerUrl.contains("/web/user/safe/block")
+                    || lowerUrl.contains("access-limit")
+                    || lowerUrl.contains("access_limit")) {
+                return true;
             }
-            if ((System.currentTimeMillis() - start) > 5 * 60 * 1000) {
-                throw new RuntimeException("滑块验证超时！");
-            }
-            break;
         }
+        if (bodyText == null || bodyText.isBlank()) {
+            return false;
+        }
+        return bodyText.contains("您的账户存在异常行为")
+                || bodyText.contains("已暂时被限制访问")
+                || bodyText.contains("请勿频繁提交刷新请求")
+                || (bodyText.contains("访问受限") && bodyText.contains("暂时无法访问此页面"));
+    }
+
+    static String extractRestoreTime(String bodyText) {
+        if (bodyText == null || bodyText.isBlank()) {
+            return null;
+        }
+        Matcher matcher = RESTORE_TIME_PATTERN.matcher(bodyText);
+        if (!matcher.find()) {
+            return null;
+        }
+        return matcher.group(1).trim().replaceAll("\\s+", " ");
+    }
+
+    String readPageBodyText() {
+        if (page == null) {
+            return "";
+        }
+        try {
+            Locator body = page.locator("body");
+            if (body != null) {
+                String text = body.innerText(new Locator.InnerTextOptions().setTimeout(3_000));
+                if (text != null && !text.isBlank()) {
+                    return text;
+                }
+                text = body.textContent(new Locator.TextContentOptions().setTimeout(3_000));
+                if (text != null && !text.isBlank()) {
+                    return text;
+                }
+            }
+        } catch (Throwable e) {
+            log.debug("读取页面 body 文本失败：{}", e.getMessage());
+        }
+        return "";
+    }
+
+    private boolean checkSecurityVerifyAndAbort(String keyword, String detail) {
+        if (riskControlAborted) {
+            return true;
+        }
+        if (isSecurityVerifyUrl(safeUrl())) {
+            abortForRiskControl("触发Boss直聘滑块安全验证", keyword, detail);
+            return true;
+        }
+        return false;
+    }
+
+    private boolean checkAccessRestrictionAndAbort(String keyword) {
+        if (riskControlAborted) {
+            return true;
+        }
+        String url = safeUrl();
+        String bodyText = readPageBodyText();
+        if (isAccessRestrictedPage(url, bodyText)) {
+            String restoreTime = extractRestoreTime(bodyText);
+            String detail = restoreTime != null
+                    ? "预计恢复时间：" + restoreTime
+                    : "页面提示访问受限，未解析到具体恢复时间";
+            abortForRiskControl("触发Boss直聘访问受限", keyword, detail);
+            return true;
+        }
+        return false;
+    }
+
+    private void abortForRiskControl(String reason, String keyword, String detail) {
+        if (riskControlAborted) {
+            return;
+        }
+        riskControlAborted = true;
+
+        String url = safeUrl();
+        StringBuilder alert = new StringBuilder("【Boss直聘风控熔断】已立即中止本次自动投递\n");
+        alert.append("原因：").append(reason);
+        if (keyword != null && !keyword.isBlank()) {
+            alert.append("\n当前关键词：").append(keyword);
+        }
+        if (detail != null && !detail.isBlank()) {
+            alert.append("\n详情：").append(detail);
+        }
+        if (url != null && !url.isBlank()) {
+            alert.append("\n当前页面：").append(url);
+        }
+        alert.append("\n建议：请暂停投递并在浏览器检查账号状态，待恢复正常后再重新启动。");
+
+        String alertMessage = alert.toString();
+        log.error("Boss风控熔断，中止投递任务 | 原因：{} | 关键词：{} | 详情：{} | 页面：{}",
+                reason, keyword, detail, url);
+
+        String progressMsg = "触发Boss风控熔断已停止：" + reason
+                + (detail != null && !detail.isBlank() ? "（" + detail + "）" : "");
+        reportProgress(progressMsg, 0, 0);
+
+        Bot.sendMessageByTime(alertMessage);
     }
 
 

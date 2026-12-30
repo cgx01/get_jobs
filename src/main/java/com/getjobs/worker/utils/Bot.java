@@ -3,9 +3,12 @@ package com.getjobs.worker.utils;
 import com.getjobs.application.service.ConfigService;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.hc.client5.http.fluent.Request;
+import org.apache.hc.core5.http.ContentType;
+import org.json.JSONObject;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.annotation.Autowired;
 
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 
@@ -76,6 +79,15 @@ public class Bot {
         inst.sendMessageInstance(message);
     }
 
+    static String buildTextPayload(String message) {
+        JSONObject text = new JSONObject();
+        text.put("content", message == null ? "" : message);
+        JSONObject payload = new JSONObject();
+        payload.put("msgtype", "text");
+        payload.put("text", text);
+        return payload.toString();
+    }
+
     public void sendMessageInstance(String message) {
         if (!isSend) {
             return;
@@ -86,8 +98,8 @@ public class Bot {
         }
         try {
             String response = Request.post(hookUrl)
-                    .bodyString("{\"msgtype\": \"text\", \"text\": {\"content\": \"" + message + "\"}}",
-                            org.apache.hc.core5.http.ContentType.APPLICATION_JSON)
+                    .bodyString(buildTextPayload(message),
+                            ContentType.APPLICATION_JSON.withCharset(StandardCharsets.UTF_8))
                     .execute()
                     .returnContent()
                     .asString();
