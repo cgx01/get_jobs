@@ -27,4 +27,21 @@ public class PlaywrightUtil {
             log.error("Sleep被中断", e);
         }
     }
+
+    /**
+     * 等待指定时间（毫秒）
+     *
+     * @param millis 等待的毫秒数
+     */
+    public static void sleepMillis(long millis) {
+        if (millis <= 0) {
+            return;
+        }
+        try {
+            TimeUnit.MILLISECONDS.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.error("Sleep被中断", e);
+        }
+    }
 }

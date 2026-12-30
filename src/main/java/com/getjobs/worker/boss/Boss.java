@@ -109,6 +109,13 @@ public class Boss {
      * 执行投递
      */
     public int execute() {
+        // 切换到 Boss 标签页前台，避免停留在后台标签页时 Chrome 节流导致滚动翻页失效
+        try {
+            if (page != null) {
+                page.bringToFront();
+            }
+        } catch (Exception ignored) {}
+
         for (String cityCode : config.getCityCode()) {
             if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                 progressCallback.accept("用户取消投递", 0, 0);
@@ -244,75 +251,8 @@ public class Boss {
             openJobListWithRetry(keyword, url, cityCode);
 
             // 1. 基于 footer 出现滚动到底，确保加载全部岗位
-            int lastCount = -1;
-            int stableTries = 0;
-            int staleHits = 0;
-            // 上限 300 轮：原来写的是 5000，而且 stableTries 只触发强制触底、从不退出循环，
-            // 一旦 footer 选择器匹配不到就会空转几千轮，每轮一次 evaluate + count，
-            // 能把 playwright 线程占死几十分钟 —— 整个应用跟着卡住、投递任务也永远结束不了。
-            boolean loadedAll = false;
-            for (int i = 0; i < 300; i++) {
-                // 停止检查：滚动加载过程中也要及时响应
-                if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
-                    progressCallback.accept("用户取消投递", 0, 0);
-                    return;
-                }
-                // 滚动加载期间 Boss 会频繁增删 frame，Playwright 派发这些事件时可能
-                // 引用到已销毁的 frame（Object doesn't exist: frame@...），异常会顺着
-                // 当时在飞的那个调用抛出来。这类异常和调用本身无关，跳过这一轮继续滚就行。
-                try {
-                    // footer 可见不能立刻就当作"加载完了"：窗口最大化时首屏很短，
-                    // 第一轮 footer 就是可见的，会导致只拿到首屏 15 个岗位就退出
-                    // （实测同样的搜索条件，正常滚完是 300 个）。
-                    // 必须先滚一段、并且连着几轮没有新增岗位，footer 才算数。
-                    boolean footerVisible = false;
-                    Locator footer = page.locator("div#footer, #footer");
-                    if (footer.count() > 0 && footer.first().isVisible()) {
-                        footerVisible = true;
-                    }
-                    if (footerVisible && stableTries >= 2) {
-                        log.info("【{}】已滚动到底部且连续 {} 轮无新增，判定加载完毕", keyword, stableTries);
-                        loadedAll = true;
-                        break;
-                    }
-                    // 按视口高度的90%渐进滚动，触发懒加载
-                    page.evaluate("() => window.scrollBy(0, Math.floor(window.innerHeight * 1.5))");
-
-                    // 获取卡片数量变化，判断是否需要强制触底
-                    Locator cardsProbe = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
-                    int currentCount = cardsProbe.count();
-                    if (currentCount == lastCount) {
-                        stableTries++;
-                    } else {
-                        stableTries = 0;
-                    }
-                    lastCount = currentCount;
-
-                    if (stableTries >= 3) { // 连续多次无新增，则强制触底一次
-                        page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)");
-                        // 触底不再等待，继续检测 footer 出现
-                    }
-                    // 强制触底之后仍然连着好几轮没有新岗位，就认定加载完了。
-                    // 不能只靠 footer —— Boss 有些版式根本没有 #footer，只等它就是死循环。
-                    if (stableTries >= 8) {
-                        log.info("【{}】连续 {} 轮没有新增岗位，判定已加载完毕", keyword, stableTries);
-                        loadedAll = true;
-                        break;
-                    }
-                } catch (Exception e) {
-                    if (!isStaleObjectError(e)) {
-                        throw e;
-                    }
-                    staleHits++;
-                    if (staleHits > 20) {
-                        log.warn("【{}】滚动期间反复出现失效对象异常({}次)，停止继续加载", keyword, staleHits);
-                        break;
-                    }
-                    PlaywrightUtil.sleep(1);
-                }
-            }
-            if (!loadedAll) {
-                log.warn("【{}】滚动到达 300 轮上限仍未确认加载完毕，按当前已加载的岗位继续", keyword);
+            if (!scrollToLoadAllJobs(keyword)) {
+                return;
             }
             // 统计最终岗位数量
             int loadedCount = countJobCards();
@@ -897,6 +837,167 @@ public class Boss {
             }
         }
         throw last;
+    }
+
+    private static final int SCROLL_MAX_ROUNDS = 300;
+    private static final int SCROLL_FORCE_BOTTOM_AFTER = 2;
+    private static final int SCROLL_NUDGE_UP_AT = 4;
+    private static final int SCROLL_FOOTER_STABLE_TRIES = 3;
+    private static final int SCROLL_MAX_STABLE_TRIES = 8;
+    private static final long SCROLL_ACTIVE_WAIT_MS = 350L;
+    private static final long SCROLL_STABLE_WAIT_MS = 700L;
+    private static final long SCROLL_NUDGE_WAIT_MS = 400L;
+
+    private static final String SCROLL_JOB_LIST_JS = """
+            (opts) => {
+              const forceBottom = !!(opts && opts.forceBottom);
+              const nudgeUp = !!(opts && opts.nudgeUp);
+              const step = Math.max(Math.floor((window.innerHeight || 0) * 1.5), 1200);
+              const docEl = document.scrollingElement || document.documentElement || document.body;
+              const maxY = Math.max(
+                document.body ? document.body.scrollHeight : 0,
+                document.documentElement ? document.documentElement.scrollHeight : 0,
+                docEl ? docEl.scrollHeight : 0
+              );
+              const applyScroll = (el, targetMax) => {
+                if (!el) return;
+                if (nudgeUp && targetMax > 300) {
+                  el.scrollTop = Math.max(0, targetMax - 300);
+                } else if (forceBottom) {
+                  el.scrollTop = targetMax;
+                } else {
+                  el.scrollTop += step;
+                }
+              };
+              if (nudgeUp && maxY > 300) {
+                window.scrollTo(0, Math.max(0, maxY - 300));
+              } else if (forceBottom) {
+                window.scrollTo(0, maxY);
+              } else {
+                window.scrollBy(0, step);
+              }
+              applyScroll(docEl, docEl ? docEl.scrollHeight : maxY);
+              if (document.body && document.body !== docEl) {
+                applyScroll(document.body, document.body.scrollHeight);
+              }
+              if (document.documentElement && document.documentElement !== docEl) {
+                applyScroll(document.documentElement, document.documentElement.scrollHeight);
+              }
+              const list = document.querySelector('ul.rec-job-list, ul.job-list-box');
+              let scrolledContainer = '';
+              let node = list;
+              while (node) {
+                if (node.scrollHeight > node.clientHeight + 20) {
+                  const style = window.getComputedStyle(node);
+                  if (/(auto|scroll|overlay)/.test(style.overflowY || '') || node === document.body) {
+                    applyScroll(node, node.scrollHeight);
+                    if (forceBottom || nudgeUp) {
+                      node.dispatchEvent(new Event('scroll'));
+                    }
+                    if (!scrolledContainer && node.scrollTop > 0) {
+                      scrolledContainer = node.tagName.toLowerCase()
+                        + (node.className && typeof node.className === 'string'
+                            ? '.' + node.className.trim().split(/\\s+/)[0] : '');
+                    }
+                  }
+                }
+                node = node.parentElement;
+              }
+              if (forceBottom && !nudgeUp) {
+                if (list) {
+                  const lastCard = list.querySelector('li.job-card-box:last-of-type');
+                  if (lastCard && typeof lastCard.scrollIntoView === 'function') {
+                    lastCard.scrollIntoView({ block: 'end', behavior: 'instant' });
+                  }
+                }
+                window.dispatchEvent(new Event('scroll'));
+              }
+              const scrollY = Math.round(window.scrollY || (docEl ? docEl.scrollTop : 0));
+              const bodyTop = Math.round(document.body ? document.body.scrollTop : 0);
+              return 'innerHeight=' + (window.innerHeight || 0)
+                + ', scrollY=' + scrollY
+                + ', bodyTop=' + bodyTop
+                + ', scrollHeight=' + maxY
+                + ', hidden=' + (!!document.hidden)
+                + ', scroller=' + (scrolledContainer || 'window');
+            }
+            """;
+
+    /**
+     * 滚动加载当前关键词的全部岗位，直到触底无新增或达到上限。
+     *
+     * @return false 表示用户在加载期间触发了停止
+     */
+    boolean scrollToLoadAllJobs(String keyword) {
+        int lastCount = -1;
+        int stableTries = 0;
+        int staleHits = 0;
+        boolean loadedAll = false;
+        String lastScrollState = "";
+        for (int i = 0; i < SCROLL_MAX_ROUNDS; i++) {
+            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                if (progressCallback != null) {
+                    progressCallback.accept("用户取消投递", 0, 0);
+                }
+                return false;
+            }
+            try {
+                boolean nudgeUp = (stableTries == SCROLL_NUDGE_UP_AT);
+                boolean forceBottom = (stableTries >= SCROLL_FORCE_BOTTOM_AFTER) && !nudgeUp;
+                Object state = page.evaluate(SCROLL_JOB_LIST_JS, Map.of(
+                        "forceBottom", forceBottom,
+                        "nudgeUp", nudgeUp
+                ));
+                if (state != null) {
+                    lastScrollState = String.valueOf(state);
+                }
+
+                // 给懒加载接口留出返回和渲染窗口，避免无等待空转在 <1s 内耗尽重试
+                long waitMs = nudgeUp ? SCROLL_NUDGE_WAIT_MS
+                        : (stableTries == 0 ? SCROLL_ACTIVE_WAIT_MS : SCROLL_STABLE_WAIT_MS);
+                PlaywrightUtil.sleepMillis(waitMs);
+
+                Locator cardsProbe = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
+                int currentCount = cardsProbe.count();
+                if (currentCount == lastCount) {
+                    stableTries++;
+                } else {
+                    stableTries = 0;
+                }
+                lastCount = currentCount;
+
+                boolean footerVisible = false;
+                Locator footer = page.locator("div#footer, #footer");
+                if (footer.count() > 0 && footer.first().isVisible()) {
+                    footerVisible = true;
+                }
+                if (footerVisible && stableTries >= SCROLL_FOOTER_STABLE_TRIES) {
+                    log.info("【{}】已滚动到底部且连续 {} 轮无新增，判定加载完毕（{}）", keyword, stableTries, lastScrollState);
+                    loadedAll = true;
+                    break;
+                }
+                if (stableTries >= SCROLL_MAX_STABLE_TRIES) {
+                    log.info("【{}】连续 {} 轮没有新增岗位，判定已加载完毕（{}）", keyword, stableTries, lastScrollState);
+                    loadedAll = true;
+                    break;
+                }
+            } catch (Exception e) {
+                if (!isStaleObjectError(e)) {
+                    throw e;
+                }
+                staleHits++;
+                if (staleHits > 20) {
+                    log.warn("【{}】滚动期间反复出现失效对象异常({}次)，停止继续加载", keyword, staleHits);
+                    break;
+                }
+                PlaywrightUtil.sleep(1);
+            }
+        }
+        if (!loadedAll) {
+            log.warn("【{}】滚动到达 {} 轮上限仍未确认加载完毕，按当前已加载的岗位继续（{}）",
+                    keyword, SCROLL_MAX_ROUNDS, lastScrollState);
+        }
+        return true;
     }
 
     /**
